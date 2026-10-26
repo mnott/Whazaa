@@ -61,6 +61,7 @@ import { stopTypingIndicator } from "./typing.js";
 import { trackContact } from "./contacts.js";
 import { downloadImageToTemp, downloadAudioAndTranscribe, downloadDocumentToDownloads } from "./media.js";
 import { log } from "./log.js";
+import { mirrorVoiceNote, MIRROR_PREFIX, type InboundVerdict } from "./transcribe-mirror.js";
 import type { WatcherConnStatus } from "./types.js";
 
 /**
@@ -101,16 +102,20 @@ export interface InboundInfo {
   groupName?: string;
   text: string;
   designatedChats: string[];
-  /** Voice note reference for a later `transcribe` subscription mode (no transcription here). */
-  audio?: { msgId: string; seconds: number; ptt: boolean; mimetype?: string };
+  /** Message carries a voice note / audio. */
+  audio: boolean;
+  /** Baileys upsert type "notify" (a live message), false for history sync. */
+  live: boolean;
+  /** Message timestamp, epoch ms. */
+  timestamp: number;
 }
 
-/** Resolves to the hub's verdict kind: "operator" | "external" | "ignore". Fail closed on error. */
-export type InboundClassifier = (m: InboundInfo) => Promise<string>;
+/** The hub's verdict: kind "operator" | "external" | "ignore", plus the transcribe-subscription answer. */
+export type InboundClassifier = (m: InboundInfo) => Promise<InboundVerdict>;
 
 export async function connectWatcher(
   onMessage: (body: string, msgId: string, timestamp: number) => void,
-  classify: InboundClassifier = async () => "ignore"
+  classify: InboundClassifier = async () => ({ kind: "ignore", transcribe: false, speaker: "" })
 ): Promise<{
   cleanup: () => void;
   triggerLogin: () => Promise<void>;
@@ -455,7 +460,7 @@ export async function connectWatcher(
       }
     });
 
-    sock.ev.on("messages.upsert", async ({ messages }) => {
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (!connStatus.selfJid && !connStatus.selfLid && !connStatus.phoneNumber) return;
 
       const stripDevice = (jid: string) => jid.replace(/:\d+@/, "@");
@@ -527,16 +532,34 @@ export async function connectWatcher(
             ...(selfLid ? [selfLid] : []),
             ...(isSelfChat ? [remoteJidNorm] : []),
           ],
-          audio: audioMsg0
-            ? { msgId, seconds: audioMsg0.seconds ?? 0, ptt: audioMsg0.ptt === true, mimetype: audioMsg0.mimetype ?? undefined }
-            : undefined,
+          audio: isAudio,
+          live: type === "notify",
+          timestamp,
         };
-        let verdict = "ignore";
+        let verdictFull: InboundVerdict = { kind: "ignore", transcribe: false, speaker: "" };
         try {
-          verdict = await classify(info);
+          verdictFull = await classify(info);
         } catch (err) {
           log(`whatsapp_inbound failed for ${remoteJidNorm}: ${err instanceof Error ? err.message : String(err)} — not delivered as operator input`);
         }
+        const verdict = verdictFull.kind;
+
+        // Voice note in a chat with a transcribe subscription: mirror the transcript back.
+        if (isAudio && verdictFull.transcribe && !info.text.startsWith(MIRROR_PREFIX)) {
+          const sockRef = sock;
+          if (sockRef) {
+            const seconds = audioMsg0?.seconds ?? 0;
+            const isPtt = audioMsg0?.ptt === true;
+            void mirrorVoiceNote(verdictFull, remoteJidNorm, info.text, seconds, {
+              transcribe: () => downloadAudioAndTranscribe(msg, sockRef, seconds, isPtt),
+              send: async (jid, text) => {
+                const { watcherSendMessage } = await import("./send.js");
+                return watcherSendMessage(text, jid, { broadcast: false });
+              },
+            });
+          }
+        }
+
         const isOperator = verdict === "operator" && !!isSelfChat;
         if (isSelfChat && !isOperator) {
           log(`Self-chat message not delivered as operator input (hub verdict: ${verdict})`);

@@ -166,7 +166,12 @@ export async function watch(rawSessionId?: string): Promise<void> {
     },
     async (info) => {
       const r = await hubClient.call_raw("whatsapp_inbound", info as unknown as Record<string, unknown>);
-      return String((r as { kind?: unknown }).kind ?? "ignore");
+      const v = r as { kind?: unknown; transcribe?: unknown; speaker?: unknown };
+      return {
+        kind: String(v.kind ?? "ignore"),
+        transcribe: v.transcribe === true,
+        speaker: String(v.speaker ?? "unknown"),
+      };
     }
   );
   cleanupWatcher = cleanup;
