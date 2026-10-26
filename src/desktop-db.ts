@@ -38,6 +38,16 @@ const DESKTOP_DB_PATH = join(
 /** Seconds between Unix epoch (1970-01-01) and Apple Core Data epoch (2001-01-01) */
 const APPLE_EPOCH_OFFSET = 978307200;
 
+let warned = false;
+
+/** Log the first open/query failure once; callers fall back to the Baileys store. */
+function warnUnavailableOnce(err: unknown): void {
+  if (warned) return;
+  warned = true;
+  const msg = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`[whazaa] Desktop DB unavailable, using Baileys store: ${msg}\n`);
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -72,7 +82,13 @@ export interface DesktopChat {
 export function listChats(search?: string, limit?: number): DesktopChat[] | null {
   if (!isDesktopDbAvailable()) return null;
 
-  const db = new Database(DESKTOP_DB_PATH, { readonly: true });
+  let db: Database.Database;
+  try {
+    db = new Database(DESKTOP_DB_PATH, { readonly: true });
+  } catch (err) {
+    warnUnavailableOnce(err);
+    return null;
+  }
   try {
     let query = `
       SELECT
@@ -115,6 +131,9 @@ export function listChats(search?: string, limit?: number): DesktopChat[] | null
       unreadCount: r.unread ?? 0,
       archived: r.archived === 1,
     }));
+  } catch (err) {
+    warnUnavailableOnce(err);
+    return null;
   } finally {
     db.close();
   }
@@ -148,7 +167,13 @@ export interface DesktopMessage {
 export function getMessages(jid: string, limit?: number): DesktopMessage[] | null {
   if (!isDesktopDbAvailable()) return null;
 
-  const db = new Database(DESKTOP_DB_PATH, { readonly: true });
+  let db: Database.Database;
+  try {
+    db = new Database(DESKTOP_DB_PATH, { readonly: true });
+  } catch (err) {
+    warnUnavailableOnce(err);
+    return null;
+  }
   try {
     // Normalise the JID — strip leading + and append @s.whatsapp.net if bare
     const normalised = normaliseJid(jid);
@@ -207,6 +232,9 @@ export function getMessages(jid: string, limit?: number): DesktopMessage[] | nul
         };
       })
       .reverse(); // Chronological order (oldest first)
+  } catch (err) {
+    warnUnavailableOnce(err);
+    return null;
   } finally {
     db.close();
   }
