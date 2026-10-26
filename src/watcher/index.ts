@@ -163,6 +163,10 @@ export async function watch(rawSessionId?: string): Promise<void> {
       }).catch((err) => {
         log(`Hub route_message failed: ${err instanceof Error ? err.message : String(err)}`);
       });
+    },
+    async (info) => {
+      const r = await hubClient.call_raw("whatsapp_inbound", info as unknown as Record<string, unknown>);
+      return String((r as { kind?: unknown }).kind ?? "ignore");
     }
   );
   cleanupWatcher = cleanup;
