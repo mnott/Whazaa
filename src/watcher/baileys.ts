@@ -92,8 +92,25 @@ import type { WatcherConnStatus } from "./types.js";
  *     state, and opens a fresh socket to display a new QR code.  Used by the
  *     `login` IPC method so the user can re-pair without restarting the watcher.
  */
+/** What the adapter reads off one upsert event; sent to the hub's whatsapp_inbound. */
+export interface InboundInfo {
+  chatJid: string;
+  fromMe: boolean;
+  senderJid?: string;
+  senderName?: string;
+  groupName?: string;
+  text: string;
+  designatedChats: string[];
+  /** Voice note reference for a later `transcribe` subscription mode (no transcription here). */
+  audio?: { msgId: string; seconds: number; ptt: boolean; mimetype?: string };
+}
+
+/** Resolves to the hub's verdict kind: "operator" | "external" | "ignore". Fail closed on error. */
+export type InboundClassifier = (m: InboundInfo) => Promise<string>;
+
 export async function connectWatcher(
-  onMessage: (body: string, msgId: string, timestamp: number) => void
+  onMessage: (body: string, msgId: string, timestamp: number) => void,
+  classify: InboundClassifier = async () => "ignore"
 ): Promise<{
   cleanup: () => void;
   triggerLogin: () => Promise<void>;
@@ -438,7 +455,7 @@ export async function connectWatcher(
       }
     });
 
-    sock.ev.on("messages.upsert", ({ messages }) => {
+    sock.ev.on("messages.upsert", async ({ messages }) => {
       if (!connStatus.selfJid && !connStatus.selfLid && !connStatus.phoneNumber) return;
 
       const stripDevice = (jid: string) => jid.replace(/:\d+@/, "@");
@@ -495,7 +512,38 @@ export async function connectWatcher(
           continue;
         }
 
-        if (isSelfChat) {
+        // Ask the hub what this message is. Only kind=operator may be typed.
+        const isGroup = remoteJidNorm.endsWith("@g.us");
+        const audioMsg0 = isAudio ? msg.message!.audioMessage! : null;
+        const info: InboundInfo = {
+          chatJid: remoteJidNorm,
+          fromMe: msg.key?.fromMe === true,
+          senderJid: isGroup ? (msg.key?.participant ? stripDevice(msg.key.participant) : undefined) : undefined,
+          senderName: msg.pushName || undefined,
+          groupName: isGroup ? (chatStore.get(remoteJid)?.name ?? chatStore.get(remoteJidNorm)?.name ?? undefined) : undefined,
+          text: body ?? (isImage ? "[image]" : isAudio ? "[voice note]" : "[file]"),
+          designatedChats: [
+            ...(connStatus.selfJid ? [stripDevice(connStatus.selfJid)] : []),
+            ...(selfLid ? [selfLid] : []),
+            ...(isSelfChat ? [remoteJidNorm] : []),
+          ],
+          audio: audioMsg0
+            ? { msgId, seconds: audioMsg0.seconds ?? 0, ptt: audioMsg0.ptt === true, mimetype: audioMsg0.mimetype ?? undefined }
+            : undefined,
+        };
+        let verdict = "ignore";
+        try {
+          verdict = await classify(info);
+        } catch (err) {
+          log(`whatsapp_inbound failed for ${remoteJidNorm}: ${err instanceof Error ? err.message : String(err)} — not delivered as operator input`);
+        }
+        const isOperator = verdict === "operator" && !!isSelfChat;
+        if (isSelfChat && !isOperator) {
+          log(`Self-chat message not delivered as operator input (hub verdict: ${verdict})`);
+          continue;
+        }
+
+        if (isOperator) {
           noteSelfChatJid(remoteJid);
           if (isImage) {
             // Download image to temp file, then deliver path (+ optional caption) to iTerm2
@@ -560,7 +608,8 @@ export async function connectWatcher(
             onMessage(body!, msgId, timestamp);
           }
         } else {
-          // Non-self-chat message: store in per-contact queue and update directory
+          // Not operator input: local per-contact queue only (whatsapp_receive); never typed.
+          // Store in per-contact queue and update directory
           const senderName =
             (msg.pushName ?? null) ||
             (msg.key?.participant
