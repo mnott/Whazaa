@@ -191,7 +191,7 @@ export async function transcribeLastVoiceNotes(
   msgs: proto.IWebMessageInfo[],
   chatJid: string,
   sock: MediaSock,
-  speakerFor: (msg: proto.IWebMessageInfo) => string,
+  speakerFor: (msg: proto.IWebMessageInfo) => string | Promise<string>,
   send: (chatJid: string, text: string) => Promise<unknown>,
 ): Promise<{ transcript: string; speaker: string }[]> {
   const results: { transcript: string; speaker: string }[] = [];
@@ -199,7 +199,7 @@ export async function transcribeLastVoiceNotes(
     const raw = await transcribeStoredVoiceMessage(msg, sock);
     const transcript = raw.replace(LABEL, "").trim().slice(0, MAX_CHARS);
     if (!transcript) continue;
-    const speaker = speakerFor(msg);
+    const speaker = await speakerFor(msg);
     const seconds = msg.message?.audioMessage?.seconds ?? 0;
     await mirrorVoiceNote(
       { kind: "external", transcribe: true, speaker },

@@ -62,6 +62,7 @@ import { trackContact } from "./contacts.js";
 import { downloadImageToTemp, downloadAudioAndTranscribe, downloadDocumentToDownloads } from "./media.js";
 import { log } from "./log.js";
 import { mirrorVoiceNote, MIRROR_PREFIX, type InboundVerdict } from "./transcribe-mirror.js";
+import { resolveSpeakerName } from "./speaker.js";
 import type { WatcherConnStatus } from "./types.js";
 
 /**
@@ -550,7 +551,16 @@ export async function connectWatcher(
           if (sockRef) {
             const seconds = audioMsg0?.seconds ?? 0;
             const isPtt = audioMsg0?.ptt === true;
-            void mirrorVoiceNote(verdictFull, remoteJidNorm, info.text, seconds, {
+            // Name the speaker locally (pushName > contact store > phone number),
+            // never a raw "@lid" id; the hub's speaker is only a fallback.
+            const speaker = await resolveSpeakerName(msg, {
+              lidMapping: sockRef.signalRepository?.lidMapping ?? null,
+            });
+            const verdictForMirror: InboundVerdict = {
+              ...verdictFull,
+              speaker: speaker || verdictFull.speaker || "Someone",
+            };
+            void mirrorVoiceNote(verdictForMirror, remoteJidNorm, info.text, seconds, {
               transcribe: () => downloadAudioAndTranscribe(msg, sockRef, seconds, isPtt),
               send: async (jid, text) => {
                 const { watcherSendMessage } = await import("./send.js");

@@ -108,6 +108,7 @@ import {
 import { stripItermPrefix, snapshotAllSessions, typeIntoSession } from "./iterm-core.js";
 import { hybridManager, WatcherClient, broadcastStatus } from "aibroker";
 import { findVoiceMessages, transcribeLastVoiceNotes } from "./transcribe-mirror.js";
+import { resolveSpeakerName } from "./speaker.js";
 import { log } from "./log.js";
 import type { IpcRequest, IpcResponse, QueuedMessage } from "./types.js";
 
@@ -1021,11 +1022,13 @@ async function handleTranscribeLast(
     return;
   }
 
-  // Speaker resolution mirrors the hub's decideTranscribe rules: our own
-  // messages are the operator, group senders fall back to participant JID.
-  const speakerFor = (m: proto.IWebMessageInfo): string => {
+  // Speaker names come from the shared resolver (pushName > contact store >
+  // phone number, never a raw "@lid" id); our own messages are the operator.
+  const speakerFor = async (m: proto.IWebMessageInfo): Promise<string> => {
     if (m.key?.fromMe) return "operator";
-    return m.pushName ?? (m.key?.participant ? stripDevice(m.key.participant) : "unknown");
+    return resolveSpeakerName(m, {
+      lidMapping: watcherSock?.signalRepository?.lidMapping ?? null,
+    });
   };
 
   try {
