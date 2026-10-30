@@ -33,6 +33,7 @@
  * | `contacts`    | List contacts, merging the contact directory with the Baileys store. |
  * | `chats`       | List chats (Desktop DB preferred, Baileys chatStore as fallback). |
  * | `history`     | Fetch historical messages for a JID via Baileys on-demand sync. |
+ * | `transcribe_last` | Transcribe the newest voice note(s) already in a chat and mirror the transcript back. |
  * | `tts`         | Convert text to a voice note (Kokoro TTS) and send via WhatsApp. |
  * | `speak`       | Synthesise speech and play it locally via the system speaker. |
  * | `voice_config`| Get or set voice synthesis configuration (voice, modes, personas). |
@@ -106,6 +107,7 @@ import {
 } from "./iterm-sessions.js";
 import { stripItermPrefix, snapshotAllSessions, typeIntoSession } from "./iterm-core.js";
 import { hybridManager, WatcherClient, broadcastStatus } from "aibroker";
+import { findVoiceMessages, transcribeLastVoiceNotes } from "./transcribe-mirror.js";
 import { log } from "./log.js";
 import type { IpcRequest, IpcResponse, QueuedMessage } from "./types.js";
 
@@ -926,6 +928,134 @@ async function handleHistory(
   socket.end();
 }
 
+// Transcribe the newest voice note(s) already sitting in a chat's stored
+// history (the same messageStore `history` reads), download the media through
+// the existing Whisper path, and mirror each transcript back into that chat
+// with mirrorVoiceNote. If the media can no longer be downloaded (expired
+// media keys) this returns a clear error and posts nothing.
+async function handleTranscribeLast(
+  socket: Socket,
+  id: string,
+  params: Record<string, unknown>,
+): Promise<void> {
+  const jid = params.jid != null ? String(params.jid) : null;
+  if (!jid) {
+    sendResponse(socket, { id, ok: false, error: "jid is required" });
+    socket.end();
+    return;
+  }
+  const count = params.count != null ? Number(params.count) : 1;
+  if (!Number.isFinite(count) || count < 1) {
+    sendResponse(socket, { id, ok: false, error: "count must be >= 1" });
+    socket.end();
+    return;
+  }
+
+  if (!watcherSock || !watcherStatus.connected) {
+    sendResponse(socket, { id, ok: false, error: "Not connected to WhatsApp." });
+    socket.end();
+    return;
+  }
+
+  const normalizedJid = resolveJid(jid);
+  const stripDevice = (j: string) => j.replace(/:\d+@/, "@");
+  const chatJid = stripDevice(normalizedJid);
+  const sockRef = watcherSock;
+
+  // Newest voice notes from the store; request on-demand history when none are stored.
+  const stored = messageStore.get(chatJid) ?? [];
+  let voiceMsgs = findVoiceMessages(stored, count);
+  if (voiceMsgs.length === 0 && stored.length > 0) {
+    const oldest = stored.reduce((a, b) => {
+      const tsA = typeof a.messageTimestamp === "number" ? a.messageTimestamp : Number(a.messageTimestamp);
+      const tsB = typeof b.messageTimestamp === "number" ? b.messageTimestamp : Number(b.messageTimestamp);
+      return tsA < tsB ? a : b;
+    });
+    const historyPromise = new Promise<proto.IWebMessageInfo[]>((resolve) => {
+      const timeout = setTimeout(() => {
+        resolve(messageStore.get(chatJid) ?? stored);
+      }, 15_000);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const handler = (event: any) => {
+        const { HistorySyncType } = proto.HistorySync;
+        if (event.syncType === HistorySyncType.ON_DEMAND) {
+          clearTimeout(timeout);
+          watcherSock!.ev.off("messaging-history.set", handler);
+          const histMsgs: proto.IWebMessageInfo[] = event.messages ?? [];
+          const forChat = histMsgs.filter((m) => m.key?.remoteJid && stripDevice(m.key.remoteJid) === chatJid);
+          const arr = messageStore.get(chatJid) ?? [];
+          for (const msg of forChat) {
+            if (!arr.some((m) => m.key?.id === msg.key?.id)) arr.push(msg);
+          }
+          messageStore.set(chatJid, arr);
+          saveStoreCache();
+          resolve(arr);
+        }
+      };
+      watcherSock!.ev.on("messaging-history.set", handler);
+    });
+    try {
+      const oldestTsSec = typeof oldest.messageTimestamp === "number"
+        ? oldest.messageTimestamp
+        : Number(oldest.messageTimestamp);
+      const oldestTsMs = oldestTsSec < 1e12 ? oldestTsSec * 1000 : oldestTsSec;
+      await watcherSock.fetchMessageHistory(Math.max(count, 50), oldest.key!, oldestTsMs);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendResponse(socket, { id, ok: false, error: `fetchMessageHistory failed: ${msg}` });
+      socket.end();
+      return;
+    }
+    voiceMsgs = findVoiceMessages(await historyPromise, count);
+  }
+
+  if (voiceMsgs.length === 0) {
+    sendResponse(socket, {
+      id,
+      ok: false,
+      error: `No voice notes found in ${chatJid}: ${stored.length === 0
+        ? "the chat has no stored history the watcher can search (send a message there or fetch whatsapp_history first)"
+        : "no voice note in the stored history"}.`,
+    });
+    socket.end();
+    return;
+  }
+
+  // Speaker resolution mirrors the hub's decideTranscribe rules: our own
+  // messages are the operator, group senders fall back to participant JID.
+  const speakerFor = (m: proto.IWebMessageInfo): string => {
+    if (m.key?.fromMe) return "operator";
+    return m.pushName ?? (m.key?.participant ? stripDevice(m.key.participant) : "unknown");
+  };
+
+  try {
+    const transcribed = await transcribeLastVoiceNotes(voiceMsgs, chatJid, sockRef, speakerFor, async (mirrorJid, text) => {
+      const { watcherSendMessage } = await import("./send.js");
+      return watcherSendMessage(text, mirrorJid, { broadcast: false });
+    });
+    if (transcribed.length === 0) {
+      sendResponse(socket, { id, ok: false, error: "Voice note(s) found but no transcript produced." });
+    } else {
+      sendResponse(socket, {
+        id,
+        ok: true,
+        result: {
+          chatJid,
+          count: transcribed.length,
+          transcripts: transcribed.map((t) => ({ speaker: t.speaker, transcript: t.transcript })),
+          text: transcribed.map((t) => `${t.speaker}: ${t.transcript}`).join("\n"),
+        },
+      });
+    }
+  } catch (err) {
+    // Download/transcription failure — nothing was posted (transcribe happens before send).
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`transcribe_last failed for ${chatJid}: ${msg}`);
+    sendResponse(socket, { id, ok: false, error: msg });
+  }
+  socket.end();
+}
+
 // Convert text to a voice note (Kokoro TTS) and send via WhatsApp.
 // Proxied to the AIBroker hub — the hub generates audio and delivers it
 // back via the "deliver" IPC call so the adapter sends it via WhatsApp.
@@ -1488,6 +1618,7 @@ async function handleRequest(
     case "contacts":     return handleContacts(socket, id, params);
     case "chats":        return handleChats(socket, id, params);
     case "history":      return handleHistory(socket, id, params);
+    case "transcribe_last": return handleTranscribeLast(socket, id, params);
     case "tts":          return handleTts(socket, id, params);
     case "speak":        return handleSpeak(socket, id, params);
     case "voice_config": return handleVoiceConfig(socket, id, params);
