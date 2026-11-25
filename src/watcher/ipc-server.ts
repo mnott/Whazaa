@@ -403,7 +403,14 @@ async function handleSendFile(
   const fileRecipient = params.recipient != null ? String(params.recipient) : undefined;
   const fileCaption = params.caption != null ? String(params.caption) : undefined;
   const prettify = params.prettify === true;
-  const targetJidFile = fileRecipient ? resolveRecipient(fileRecipient) : selfChatJid();
+  let targetJidFile: string;
+  try {
+    targetJidFile = fileRecipient ? resolveRecipient(fileRecipient) : selfChatJid();
+  } catch (err) {
+    sendResponse(socket, { id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    socket.end();
+    return;
+  }
 
   // Prettify mode: convert text/markdown files to WhatsApp-formatted messages
   const fileName = basename(filePath);
@@ -535,7 +542,14 @@ function handleReceive(
     sendResponse(socket, { id, ok: true, result: { messages: combined } });
   } else {
     // Specific contact: resolve their JID and drain their queue
-    const targetJid = resolveRecipient(fromParam);
+    let targetJid: string;
+    try {
+      targetJid = resolveRecipient(fromParam);
+    } catch (err) {
+      sendResponse(socket, { id, ok: false, error: err instanceof Error ? err.message : String(err) });
+      socket.end();
+      return;
+    }
     const q = contactMessageQueues.get(targetJid) ?? [];
     const messages = q.splice(0);
     sendResponse(socket, { id, ok: true, result: { messages } });
