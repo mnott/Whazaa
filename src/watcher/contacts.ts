@@ -117,8 +117,7 @@ export function resolveNameToJid(name: string): string | null {
  *     (`+` or digit followed by digits/spaces/dashes), delegate directly to
  *     {@link resolveJid}.
  *  2. Otherwise attempt a name lookup via {@link resolveNameToJid}.
- *  3. If the name lookup fails, fall through to {@link resolveJid} treating
- *     the string as a bare phone number.
+ *  3. If the name lookup fails, throw (no JID is fabricated from a name).
  *
  * @param recipient  Phone number, display name, or existing JID.
  * @returns          Normalized WhatsApp JID string.
@@ -138,8 +137,10 @@ export function resolveRecipient(recipient: string): string {
     return nameJid;
   }
 
-  // Fall back to treating it as a phone number
-  return resolveJid(trimmed);
+  // Never fabricate a JID from a plain name: it would be "sent" to nobody.
+  throw new Error(
+    `Unknown WhatsApp recipient "${trimmed}": no contact matches. Use a phone number, JID, or an exact contact name.`,
+  );
 }
 
 /**
