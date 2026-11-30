@@ -33,7 +33,7 @@
  * | `contacts`    | List contacts, merging the contact directory with the Baileys store. |
  * | `chats`       | List chats (Desktop DB preferred, Baileys chatStore as fallback). |
  * | `history`     | Fetch historical messages for a JID via Baileys on-demand sync. |
- * | `transcribe_last` | Transcribe the newest voice note(s) already in a chat and mirror the transcript back. |
+ * | `transcribe_last` | Transcribe the newest voice note(s) already in a chat; mirror the transcript back unless `mirror=false`. |
  * | `tts`         | Convert text to a voice note (Kokoro TTS) and send via WhatsApp. |
  * | `speak`       | Synthesise speech and play it locally via the system speaker. |
  * | `voice_config`| Get or set voice synthesis configuration (voice, modes, personas). |
@@ -965,6 +965,9 @@ async function handleTranscribeLast(
     socket.end();
     return;
   }
+  // Default true = current behaviour (transcript mirrored back into the chat).
+  // Pass mirror=false to read a voice note privately without posting anything.
+  const mirror = params.mirror != null ? Boolean(params.mirror) : true;
 
   if (!watcherSock || !watcherStatus.connected) {
     sendResponse(socket, { id, ok: false, error: "Not connected to WhatsApp." });
@@ -1049,7 +1052,7 @@ async function handleTranscribeLast(
     const transcribed = await transcribeLastVoiceNotes(voiceMsgs, chatJid, sockRef, speakerFor, async (mirrorJid, text) => {
       const { watcherSendMessage } = await import("./send.js");
       return watcherSendMessage(text, mirrorJid, { broadcast: false });
-    });
+    }, mirror);
     if (transcribed.length === 0) {
       sendResponse(socket, { id, ok: false, error: "Voice note(s) found but no transcript produced." });
     } else {

@@ -185,6 +185,11 @@ export async function transcribeStoredVoiceMessage(
  * chat via mirrorVoiceNote. Media download happens BEFORE anything is posted:
  * if the keys expired, this throws and nothing is sent.
  *
+ * With `mirror = false` the transcript is returned but never posted back into
+ * the chat — for reading a voice note privately (e.g. a 1:1).
+ *
+ * @param transcribe - Download + Whisper for one message; defaults to
+ *   transcribeStoredVoiceMessage (injectable for tests).
  * @returns one entry per transcribed message.
  */
 export async function transcribeLastVoiceNotes(
@@ -193,21 +198,25 @@ export async function transcribeLastVoiceNotes(
   sock: MediaSock,
   speakerFor: (msg: proto.IWebMessageInfo) => string | Promise<string>,
   send: (chatJid: string, text: string) => Promise<unknown>,
+  mirror = true,
+  transcribe: (msg: proto.IWebMessageInfo, sock: MediaSock) => Promise<string> = transcribeStoredVoiceMessage,
 ): Promise<{ transcript: string; speaker: string }[]> {
   const results: { transcript: string; speaker: string }[] = [];
   for (const msg of msgs) {
-    const raw = await transcribeStoredVoiceMessage(msg, sock);
+    const raw = await transcribe(msg, sock);
     const transcript = raw.replace(LABEL, "").trim().slice(0, MAX_CHARS);
     if (!transcript) continue;
     const speaker = await speakerFor(msg);
-    const seconds = msg.message?.audioMessage?.seconds ?? 0;
-    await mirrorVoiceNote(
-      { kind: "external", transcribe: true, speaker },
-      chatJid,
-      "[voice note]",
-      seconds,
-      { transcribe: () => Promise.resolve(raw), send },
-    );
+    if (mirror) {
+      const seconds = msg.message?.audioMessage?.seconds ?? 0;
+      await mirrorVoiceNote(
+        { kind: "external", transcribe: true, speaker },
+        chatJid,
+        "[voice note]",
+        seconds,
+        { transcribe: () => Promise.resolve(raw), send },
+      );
+    }
     results.push({ transcript, speaker });
   }
   return results;
