@@ -19,7 +19,7 @@
 
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
@@ -120,7 +120,7 @@ function scheduleReconnect(): void {
 async function connect(): Promise<void> {
   const authDir = resolveAuthDir();
   const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
-  const { version } = await fetchLatestBaileysVersion();
+  const { version } = await fetchLatestWaWebVersion();
 
   sock = makeWASocket({
     auth: {
