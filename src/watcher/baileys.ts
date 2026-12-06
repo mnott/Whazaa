@@ -34,7 +34,7 @@ import { randomUUID } from "node:crypto";
 
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
   proto,
@@ -244,11 +244,11 @@ export async function connectWatcher(
   async function openSocket(): Promise<void> {
     const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
 
-    // fetchLatestBaileysVersion() is an unbounded network call. If it hangs,
+    // fetchLatestWaWebVersion() is an unbounded network call. If it hangs,
     // openSocket() never settles and the reconnect loop dies silently — so cap
     // it and fall back to the version bundled with Baileys.
     const version = await Promise.race([
-      fetchLatestBaileysVersion().then(({ version: v }) => v),
+      fetchLatestWaWebVersion().then(({ version: v }) => v),
       new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), VERSION_FETCH_TIMEOUT_MS)),
     ]).catch(() => undefined);
 
