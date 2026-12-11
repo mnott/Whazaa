@@ -3,26 +3,22 @@
  * "📝 <Speaker> said: <transcript>" goes back to the same chat.
  */
 
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
-import { execFile } from "node:child_process";
 
 import { downloadMediaMessage, proto } from "@whiskeysockets/baileys";
 import type makeWASocket from "@whiskeysockets/baileys";
 import pino from "pino";
 
-import { WHISPER_BIN, WHISPER_MODEL } from "aibroker";
 import { log } from "./log.js";
+import { transcribeAudioFile } from "./stt.js";
 
 /** Minimal socket surface needed to re-request expired media. */
 export interface MediaSock {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   updateMediaMessage: (msg: any) => Promise<any>;
 }
-
-const execFileAsync = promisify(execFile);
 
 export const MIRROR_PREFIX = "📝 ";
 const MAX_CHARS = 4000;
@@ -110,12 +106,9 @@ export async function transcribeStoredVoiceMessage(
   const label = isPtt ? "[Voice note]" : "[Audio]";
   const audioBase = `whazaa-last-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const audioFile = join(tmpdir(), `${audioBase}.ogg`);
-  const txtPath = join(tmpdir(), `${audioBase}.txt`);
   const sidecars = [
-    audioFile, txtPath,
-    join(tmpdir(), `${audioBase}.json`), join(tmpdir(), `${audioBase}.vtt`),
-    join(tmpdir(), `${audioBase}.srt`), join(tmpdir(), `${audioBase}.tsv`),
-    `${audioFile.replace(/\.[^.]+$/, "")}.txt`,
+    audioFile,
+    ...["txt", "json", "vtt", "srt", "tsv"].map((e) => join(tmpdir(), `${audioBase}.${e}`)),
   ];
 
   try {
@@ -138,40 +131,10 @@ export async function transcribeStoredVoiceMessage(
     }
 
     writeFileSync(audioFile, buffer);
-    log(`transcribe_last: audio saved (${buffer.length} bytes), running Whisper (${WHISPER_BIN}, model=${WHISPER_MODEL})...`);
-
-    const whisper = await execFileAsync(
-      WHISPER_BIN,
-      [audioFile, "--model", WHISPER_MODEL, "--output_format", "txt", "--output_dir", tmpdir(), "--verbose", "False"],
-      {
-        timeout: 120_000,
-        env: {
-          ...process.env,
-          PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || "/usr/bin:/bin"}`,
-        },
-      },
-    ).catch((err: unknown) => {
-      const e = err as { code?: number | string; stderr?: string; message?: string };
-      throw new Error(`Whisper failed (exit ${e.code ?? "?"}): ${(e.stderr ?? "").trim().slice(0, 300) || e.message || String(err)}`);
-    });
-    // openai-whisper exits 0 even when it skips the file (e.g. ffmpeg cannot
-    // decode the downloaded blob) — the skip reason lands in stdout.
-    const stdout = whisper.stdout ?? "";
-    if (stdout.includes("Skipping")) {
-      throw new Error(`Whisper could not decode the downloaded audio: ${stdout.slice(0, 300)}`);
-    }
-
-    // openai-whisper names its output by the audio basename; match the same
-    // rule instead of guessing (covers hyphenated bases too).
-    const whisperBase = audioFile.replace(/\.[^.]+$/, "");
-    const txtAlt = `${whisperBase}.txt`;
-    const txtFinal = existsSync(txtPath) ? txtPath : existsSync(txtAlt) ? txtAlt : null;
-    if (!txtFinal) {
-      throw new Error(`Whisper produced no output at ${txtPath}`);
-    }
-    const transcript = readFileSync(txtFinal, "utf-8").replace(LABEL, "").trim().slice(0, MAX_CHARS);
-    if (!transcript) throw new Error("empty transcript");
-    return `${label}: ${transcript}`;
+    log(`transcribe_last: audio saved (${buffer.length} bytes), transcribing...`);
+    const transcript = (await transcribeAudioFile(audioFile)).replace(LABEL, "").trim().slice(0, MAX_CHARS);
+    // Empty = no speech / language outside the allowed set: caller drops it.
+    return transcript ? `${label}: ${transcript}` : "";
   } finally {
     for (const f of sidecars) {
       try { unlinkSync(f); } catch { /* ignore */ }
@@ -190,7 +153,10 @@ export async function transcribeStoredVoiceMessage(
  *
  * @param transcribe - Download + Whisper for one message; defaults to
  *   transcribeStoredVoiceMessage (injectable for tests).
- * @returns one entry per transcribed message.
+ * Per-message failures are logged and skipped; it only throws (the first error)
+ * when every message failed. Messages left after `budgetMs` are skipped.
+ *
+ * @returns one entry per transcribed message; `skipped` counts failed/over-budget ones.
  */
 export async function transcribeLastVoiceNotes(
   msgs: proto.IWebMessageInfo[],
@@ -200,24 +166,43 @@ export async function transcribeLastVoiceNotes(
   send: (chatJid: string, text: string) => Promise<unknown>,
   mirror = true,
   transcribe: (msg: proto.IWebMessageInfo, sock: MediaSock) => Promise<string> = transcribeStoredVoiceMessage,
-): Promise<{ transcript: string; speaker: string }[]> {
-  const results: { transcript: string; speaker: string }[] = [];
+  budgetMs = 80_000,
+  now: () => number = Date.now,
+): Promise<{ transcript: string; speaker: string }[] & { skipped?: number }> {
+  const results: { transcript: string; speaker: string }[] & { skipped?: number } = [];
+  const start = now();
+  let failures = 0;
+  let skipped = 0;
+  let firstErr: unknown = null;
   for (const msg of msgs) {
-    const raw = await transcribe(msg, sock);
-    const transcript = raw.replace(LABEL, "").trim().slice(0, MAX_CHARS);
-    if (!transcript) continue;
-    const speaker = await speakerFor(msg);
-    if (mirror) {
-      const seconds = msg.message?.audioMessage?.seconds ?? 0;
-      await mirrorVoiceNote(
-        { kind: "external", transcribe: true, speaker },
-        chatJid,
-        "[voice note]",
-        seconds,
-        { transcribe: () => Promise.resolve(raw), send },
-      );
+    if (now() - start >= budgetMs) {
+      skipped++;
+      continue;
     }
-    results.push({ transcript, speaker });
+    try {
+      const raw = await transcribe(msg, sock);
+      const transcript = raw.replace(LABEL, "").trim().slice(0, MAX_CHARS);
+      if (!transcript) continue;
+      const speaker = await speakerFor(msg);
+      if (mirror) {
+        const seconds = msg.message?.audioMessage?.seconds ?? 0;
+        await mirrorVoiceNote(
+          { kind: "external", transcribe: true, speaker },
+          chatJid,
+          "[voice note]",
+          seconds,
+          { transcribe: () => Promise.resolve(raw), send },
+        );
+      }
+      results.push({ transcript, speaker });
+    } catch (err) {
+      failures++;
+      skipped++;
+      firstErr ??= err;
+      log(`transcribe_last: message ${msg.key?.id ?? "?"} skipped: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
+  if (results.length === 0 && failures > 0 && failures === msgs.length) throw firstErr;
+  results.skipped = skipped;
   return results;
 }
