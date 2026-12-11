@@ -6,21 +6,18 @@
  *        (these use Baileys downloadMediaMessage and cannot move to aibroker)
  */
 
-import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
-import { promisify } from "node:util";
+import { existsSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join, extname, basename } from "node:path";
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
 
 import { downloadMediaMessage, proto } from "@whiskeysockets/baileys";
 import type makeWASocket from "@whiskeysockets/baileys";
 import pino from "pino";
 
-import { mimetypeToExt, mimetypeToDocExt, WHISPER_BIN, WHISPER_MODEL } from "aibroker";
+import { mimetypeToExt, mimetypeToDocExt } from "aibroker";
 import { log } from "./log.js";
-
-const execFileAsync = promisify(execFile);
+import { transcribeAudioFile } from "./stt.js";
 
 // ── Re-export shared utilities from aibroker ──
 
@@ -150,27 +147,13 @@ export async function downloadAudioAndTranscribe(
     );
 
     writeFileSync(audioFile, buffer as Buffer);
-    log(`Audio saved to ${audioFile}, running Whisper (${WHISPER_BIN}, model=${WHISPER_MODEL})...`);
+    log(`Audio saved to ${audioFile}, transcribing...`);
 
-    await execFileAsync(
-      WHISPER_BIN,
-      [audioFile, "--model", WHISPER_MODEL, "--output_format", "txt", "--output_dir", tmpdir(), "--verbose", "False"],
-      {
-        timeout: 120_000,
-        env: {
-          ...process.env,
-          PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || "/usr/bin:/bin"}`,
-        },
-      }
-    );
-
-    const txtPath = join(tmpdir(), `${audioBase}.txt`);
-    if (!existsSync(txtPath)) {
-      log(`Whisper did not produce output at ${txtPath}`);
+    const transcript = await transcribeAudioFile(audioFile);
+    if (!transcript) {
+      log("Transcription dropped (empty, no speech or language not allowed)");
       return null;
     }
-
-    const transcript = readFileSync(txtPath, "utf-8").trim();
     log(`Transcription: ${transcript.slice(0, 80)}`);
 
     return `${label}: ${transcript}`;

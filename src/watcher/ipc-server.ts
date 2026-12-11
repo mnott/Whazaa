@@ -1063,7 +1063,9 @@ async function handleTranscribeLast(
           chatJid,
           count: transcribed.length,
           transcripts: transcribed.map((t) => ({ speaker: t.speaker, transcript: t.transcript })),
-          text: transcribed.map((t) => `${t.speaker}: ${t.transcript}`).join("\n"),
+          skipped: transcribed.skipped ?? 0,
+          text: transcribed.map((t) => `${t.speaker}: ${t.transcript}`).join("\n")
+            + (transcribed.skipped ? `\n(${transcribed.skipped} voice note(s) skipped: failed or over time budget)` : ""),
         },
       });
     }

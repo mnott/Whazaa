@@ -26,6 +26,7 @@ import { installConsoleGuard } from "./console-guard.js";
 import { WatcherClient, DAEMON_SOCKET_PATH, createBrokerMessage } from "aibroker";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setSttHub } from "./stt.js";
 
 // ── Hub connection ──────────────────────────────────────────────────────────
 
@@ -180,6 +181,7 @@ export async function watch(rawSessionId?: string): Promise<void> {
   loadSessionRegistry();
 
   // Start IPC server for MCP clients
+  setSttHub(hubClient);
   ipcServer = startIpcServer(triggerLogin, hubClient);
 
   // Register with hub
